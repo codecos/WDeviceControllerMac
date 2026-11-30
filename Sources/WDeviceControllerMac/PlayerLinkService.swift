@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// No Glass Player 的播放器快照，用于 USB/WNDR 这类“只有声音没有元数据”的音源。
 struct PlayerLinkSnapshot: Equatable {
@@ -64,9 +65,23 @@ final class PlayerLinkService {
     private var queueRetryAfter = Date.distantPast
     private var lastEventAt = Date.distantPast
     private var pushCount = 0
+    /// 最近一次真正收到推送的时刻。与 `lastEventAt` 分开：后者会被 REST 兜底刷新，
+    /// 用它判"推送是否还活着"会把假死链路一直当成正常，永远退化成轮询。
+    private var lastPushAt = Date.distantPast
+    /// 生命周期帧的修订号与 WebHost 进程实例：迟到帧丢弃、服务端重开识别都靠它们。
+    private var lifecycleRevision: Int64 = 0
+    private var webHostInstanceId: String?
+    /// 上一次生命周期结论：库与播放所在的服务是否离线。恢复时靠它判断要不要重取。
+    private var linkDown = false
+    /// 本轮是否至少成功附着过一台节点：用来复位重连退避，
+    /// 否则运行几小时后一次短暂断开仍要按最大退避等满。
+    private var attachedThisRound = false
 
     /// 推送静默多久走一次 REST 兜底：暂停/停止后服务端不再按秒推，必须靠它对齐。
     private static let silentTimeout: TimeInterval = 4
+    /// 播放中推送彻底不来多久判假死。播放时服务端约每秒一条 state，
+    /// 15 秒仍为空只能是这条 socket 已不通（REST 通只说明另一条 TCP 还活着）。
+    private static let deadPushTimeout: TimeInterval = 15
     private static let watchdogInterval: UInt64 = 1_000_000_000
     private static let discoveryInterval: TimeInterval = 5
     /// 同一节点连续失败多少次才放弃、回到"重新发现"（对端 IP 可能已经变了）。
@@ -129,6 +144,15 @@ final class PlayerLinkService {
 
             // 已被 stop()/新的 rediscover 取代的这一轮不要再动状态，否则会把新连接的界面抹掉。
             guard !Task.isCancelled else { break }
+
+            // attachAndStream 只有流断了才返回，所以上面的 attached 永远是 false。
+            // 用"这一轮曾经连上过"复位退避，否则长时间稳定后一次短暂断开还是要等满 8 秒；
+            // 但断线本身仍要照实上报，不能因为曾经连上过就假装还在线。
+            if attachedThisRound {
+                attachedThisRound = false
+                backoff = 1
+            }
+
             if !attached { markDisconnected() }
 
             try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
@@ -163,6 +187,7 @@ final class PlayerLinkService {
         latestSnapshot = nil
 
         setConnected(true, name: nodeName)
+        attachedThisRound = true
         onSnapshot?(nil)
 
         // 先取一份 REST 快照：推送要等连接建立才有，界面不必空等这一拍。
@@ -184,6 +209,9 @@ final class PlayerLinkService {
             let task = streamSession.webSocketTask(with: url)
             task.resume()
             activeSocket = task
+            // 新连接从此刻开始计"推送新鲜度"：否则 lastPushAt 还停在很久以前，
+            // 播放态下会被立刻判成假死，刚建好的连接被自己掐掉。
+            lastPushAt = Date()
 
             let before = pushCount
 
@@ -238,6 +266,7 @@ final class PlayerLinkService {
               let type = header.type else { return }
 
         lastEventAt = Date()
+        lastPushAt = Date()
         pushCount &+= 1
 
         switch type {
@@ -261,12 +290,52 @@ final class PlayerLinkService {
             // 宿主退出/重启时位置与队列的权威值都作废：按停止收起（快照随之为 nil），
             // 重启完成后再拉一次真实状态。
             let push = try? JSONDecoder().decode(LifecyclePush.self, from: data)
-            if type == "hostExited" || push?.state == "down" {
+
+            // 先判 WebHost 进程、再判修订号：修订号只在同一个进程内单调，
+            // 服务端重开后从 1 重新数；顺序反了会把新进程的第一帧当迟到帧丢掉，
+            // "复活"就永远传不到本端。
+            var instanceChanged = false
+            if let incoming = push?.webHostInstanceId {
+                if let known = webHostInstanceId, known != incoming {
+                    instanceChanged = true
+                    lifecycleRevision = 0
+                    // 换进程 = 旧实例的一切内存快照作废，队列必须重取。
+                    currentQueue = nil
+                    queueIdentity = nil
+                }
+                webHostInstanceId = incoming
+            }
+
+            if let revision = push?.revision, revision > 0 {
+                if revision < lifecycleRevision { return }
+                lifecycleRevision = revision
+            }
+
+            // state 指 WebHost 自身，coreHost.state 指库与播放所在的服务。
+            // 只读顶层 state 会把"WebHost 还活着、CoreHost 已经没了"当成在线。
+            let coreState = push?.coreHost?.state ?? push?.state
+
+            if type == "hostExited" || coreState == "down" {
+                linkDown = true
                 currentState?.status = "stopped"
                 currentState?.positionMs = 0
                 publish()
+            } else if coreState == "up" || push?.state == "up" {
+                // 换实例、换进程、或刚从停机状态恢复，都要重取一份权威快照。
+                // 只认 restarted 不够：服务端在一个帧之后就会把 restarted 复位，
+                // 晚连上的客户端永远看不到它。
+                let wasDown = linkDown
+                linkDown = false
+                if push?.restarted == true || instanceChanged || wasDown {
+                    refreshFromRESTInBackground()
+                }
             }
-            if push?.state == "up", push?.restarted == true {
+
+        case "snapshotComplete":
+            // 服务端在每条新连接上先补快照再发这条收口标记，到了这里才算真正对齐。
+            // 之前是离线态（WebHost 重开过）就补一次 REST，否则手里还是旧实例的快照。
+            if linkDown || currentState == nil {
+                linkDown = false
                 refreshFromRESTInBackground()
             }
 
@@ -333,7 +402,19 @@ final class PlayerLinkService {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: Self.watchdogInterval)
             guard !Task.isCancelled else { return }
-            guard Date().timeIntervalSince(lastEventAt) >= Self.silentTimeout else { continue }
+
+            let now = Date()
+
+            // 播放中推送彻底不来：REST 通只说明 HTTP 那条 TCP 还活着，socket 可能已经假死
+            // （NAT 老化、对端重启）。不掐断的话会永远退化成每 4 秒轮询，进度与按钮再也不会实时。
+            // 只在播放态判：暂停/停止时服务端本来就不推送，那是正常静默。
+            if (currentState?.status ?? "").lowercased() == "playing",
+               now.timeIntervalSince(lastPushAt) >= Self.deadPushTimeout {
+                task.cancel(with: .goingAway, reason: nil)
+                return
+            }
+
+            guard now.timeIntervalSince(lastEventAt) >= Self.silentTimeout else { continue }
 
             guard let state: PlaybackStateResponse = try? await get(base, "api/state") else {
                 task.cancel(with: .goingAway, reason: nil)
@@ -352,6 +433,8 @@ final class PlayerLinkService {
         let state: PlaybackStateResponse = try await get(base, "api/state")
         currentState = state
         lastEventAt = Date()
+        // 拿到权威快照就等于重新对齐过一次，之前那条"离线"结论不再成立。
+        linkDown = false
         if let queue: QueueResponse = try? await get(base, "api/player/queue"), !(queue.items?.isEmpty ?? true) {
             currentQueue = queue
             queueIdentity = Self.identity(state)
@@ -490,6 +573,7 @@ final class PlayerLinkService {
         currentQueue = nil
         queueIdentity = nil
         lastEventAt = .distantPast
+        lastPushAt = .distantPast
         latestSnapshot = nil
         if isConnected || nodeName != nil {
             setConnected(false, name: nil)
@@ -596,9 +680,20 @@ private struct QueuePush: Decodable {
 }
 
 private struct LifecyclePush: Decodable {
-    /// `hostLifecycle` 用 "up"/"down"；`hostExited` 没有这个字段，靠 type 区分。
+    struct CoreHostState: Decodable {
+        let state: String?
+        let instanceId: String?
+    }
+
+    /// `hostLifecycle` 的 state 是 "up"/"down"（WebHost 自身）；`hostExited` 没有这个字段。
     let state: String?
     let restarted: Bool?
+    /// 同一个 WebHost 进程内单调；服务端重开后从 1 重新计数。
+    let revision: Int64?
+    /// 每次 WebHost 启动都换：变了说明服务端重开过，旧快照全部作废。
+    let webHostInstanceId: String?
+    /// 库与播放所在的服务（CoreHost）；旧服务端没有这个字段，缺失时退回顶层 state。
+    let coreHost: CoreHostState?
 }
 
 private enum PlayerLinkError: LocalizedError {
@@ -660,21 +755,27 @@ private enum PlayerDiscovery {
         var tv = timeval(tv_sec: 0, tv_usec: 150_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var target = sockaddr_in()
-        target.sin_family = sa_family_t(AF_INET)
-        target.sin_port = port.bigEndian
-        target.sin_addr.s_addr = INADDR_BROADCAST
-
         let payload = Array(probeToken.utf8)
-        let sent = payload.withUnsafeBytes { raw -> Int in
-            withUnsafePointer(to: &target) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
-                    sendto(fd, raw.baseAddress, payload.count, 0, address,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
+        // 逐个发送目标：只发 255.255.255.255 时，探测只会从默认路由那张网卡出去，
+        // 多网卡 / 代理 TUN 环境下另一侧的播放器永远收不到（表现为"一直未联动"）。
+        var sentAny = false
+        for broadcastAddress in broadcastTargets() {
+            var target = sockaddr_in()
+            target.sin_family = sa_family_t(AF_INET)
+            target.sin_port = port.bigEndian
+            target.sin_addr = broadcastAddress
+
+            let sent = payload.withUnsafeBytes { raw -> Int in
+                withUnsafePointer(to: &target) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                        sendto(fd, raw.baseAddress, payload.count, 0, address,
+                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
             }
+            if sent == payload.count { sentAny = true }
         }
-        guard sent == payload.count else { return [] }
+        guard sentAny else { return [] }
 
         var results: [String: DiscoveredPlayerNode] = [:]
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -712,5 +813,40 @@ private enum PlayerDiscovery {
         }
 
         return Array(results.values)
+    }
+
+    /// 广播目标：全局广播 + 每张已启用 IPv4 网卡的子网广播地址。
+    /// 子网地址由「本机地址 | ~掩码」算出，跳过回环、未启用与没有掩码的接口。
+    private static func broadcastTargets() -> [in_addr] {
+        var targets = [in_addr(s_addr: INADDR_BROADCAST)]
+
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, head != nil else { return targets }
+        defer { freeifaddrs(head) }
+
+        var cursor = head
+        while let entry = cursor {
+            cursor = entry.pointee.ifa_next
+
+            guard let address = entry.pointee.ifa_addr,
+                  address.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            let flags = entry.pointee.ifa_flags
+            guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            guard let mask = entry.pointee.ifa_netmask else { continue }
+
+            let local = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            }
+            let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            }
+            let subnet = local | ~netmask
+            if !targets.contains(where: { $0.s_addr == subnet }) {
+                targets.append(in_addr(s_addr: subnet))
+            }
+        }
+
+        return targets
     }
 }

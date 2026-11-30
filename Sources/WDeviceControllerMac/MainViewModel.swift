@@ -416,6 +416,10 @@ final class MainViewModel: ObservableObject {
 
     /// 系统唤醒后不看当前状态，直接重建控制连接：休眠前那条 TCP 醒来时多半已经不可用了。
     private func handleSystemWake() {
+        // 联动播放那条推送连接同样会静默失效，醒后一起重建（对端 IP 也可能已经变了）。
+        // 它自己的看门狗只有 REST 取不到才掐断，靠它自愈要等满一轮，这里直接重来。
+        playerLink.rediscover()
+
         guard shouldAutoReconnect, let device = selectedDevice else { return }
         cancelReconnect()
         reconnectAttempt = 0
