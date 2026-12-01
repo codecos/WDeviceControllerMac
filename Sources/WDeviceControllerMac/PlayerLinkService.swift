@@ -355,6 +355,13 @@ final class PlayerLinkService {
             queueIdentity = identity
         } else if let existing = currentQueue, queueIdentity == identity {
             // 同一首曲子的摘要推送：只更新翻页能力，列表沿用已拉到的完整队列。
+            //
+            // 队列通道是 10 秒挂起上限的长轮询：没有变更时宿主也会回一份同版本视图，
+            // 转成 queueChanged 帧后与手里的完全一致。翻页能力也没变就直接返回 ——
+            // 重建 QueueResponse 再走 publish() 只是白做一次比较，没有任何可显示的差异。
+            if existing.canNext == pushed.canNext, existing.canPrevious == pushed.canPrevious {
+                return
+            }
             currentQueue = QueueResponse(
                 items: existing.items,
                 canNext: pushed.canNext,
