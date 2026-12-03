@@ -15,9 +15,6 @@ struct PlayerLinkSnapshot: Equatable {
     let canPrevious: Bool
     let albumID: Int64
     let coverURL: URL?
-    /// 输出链路自检结论（WebHost PlayerStateDto.outputWarning）。
-    /// 非空表示"在播但可能没声音"，文本已是给用户看的原因。
-    let outputWarning: String?
 }
 
 /// 通过局域网直连 No Glass Player 的 WebHost。
@@ -507,9 +504,7 @@ final class PlayerLinkService {
             canNext: queue?.canNext ?? true,
             canPrevious: queue?.canPrevious ?? true,
             albumID: albumID,
-            coverURL: coverURL,
-            // 原样透传：这是"在播但可能没声音"的唯一信号，不能在这里丢。
-            outputWarning: Self.nonEmpty(state.outputWarning)
+            coverURL: coverURL
         )
     }
 
@@ -695,8 +690,6 @@ private struct PlaybackStateResponse: Decodable {
     let playbackSessionId: Int64?
     let albumId: Int64?
     let canControl: Bool?
-    /// 输出链路自检结论：与桌面/Web/Uno/SwiftUI 同一字段。
-    let outputWarning: String?
 }
 
 private struct QueueItemResponse: Decodable {

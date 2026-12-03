@@ -42,11 +42,7 @@ private struct QuickControlView: View {
                 deviceRow
 
                 if viewModel.isConnected {
-                    // No Glass Player 的结论必须可见：这两条都是"操作看着成功但实际没成"，
-                    // 只写内部状态用户永远不知道原因。
-                    if let warning = viewModel.playerOutputWarning {
-                        noticeRow(text: warning, symbol: "speaker.slash.fill")
-                    }
+                    // 命令被 No Glass Player 拒绝时必须可见：只写内部状态用户永远不知道原因。
                     if let error = viewModel.playerCommandError {
                         noticeRow(text: error, symbol: "exclamationmark.triangle.fill")
                     }
