@@ -42,6 +42,15 @@ private struct QuickControlView: View {
                 deviceRow
 
                 if viewModel.isConnected {
+                    // No Glass Player 的结论必须可见：这两条都是"操作看着成功但实际没成"，
+                    // 只写内部状态用户永远不知道原因。
+                    if let warning = viewModel.playerOutputWarning {
+                        noticeRow(text: warning, symbol: "speaker.slash.fill")
+                    }
+                    if let error = viewModel.playerCommandError {
+                        noticeRow(text: error, symbol: "exclamationmark.triangle.fill")
+                    }
+
                     if viewModel.isNowPlayingVisible {
                         nowPlayingCard
                     }
@@ -55,6 +64,30 @@ private struct QuickControlView: View {
             }
             .padding(16)
         }
+    }
+
+    /// 提示行：面板里唯一可见的错误出口。
+    /// 用固定浅色底 + 图标，避免和普通状态文字混在一起被忽略。
+    private func noticeRow(text: String, symbol: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11))
+                .foregroundStyle(Color.orange)
+                .padding(.top, 1)
+
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.orange.opacity(0.12))
+        )
     }
 
     private var header: some View {

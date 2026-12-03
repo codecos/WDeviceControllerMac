@@ -15,6 +15,9 @@ struct PlayerLinkSnapshot: Equatable {
     let canPrevious: Bool
     let albumID: Int64
     let coverURL: URL?
+    /// 输出链路自检结论（WebHost PlayerStateDto.outputWarning）。
+    /// 非空表示"在播但可能没声音"，文本已是给用户看的原因。
+    let outputWarning: String?
 }
 
 /// 通过局域网直连 No Glass Player 的 WebHost。
@@ -28,6 +31,9 @@ struct PlayerLinkSnapshot: Equatable {
 final class PlayerLinkService {
     var onConnectionChange: ((Bool, String?) -> Void)?
     var onSnapshot: ((PlayerLinkSnapshot?) -> Void)?
+    /// 播放命令的结果：nil 表示成功，字符串是被拒绝的原因（WebHost 回 409 + {"error"}）。
+    /// 原来 post 是 `try?` fire-and-forget，宿主拒绝等于"点了没反应"。
+    var onCommandResult: ((String?) -> Void)?
 
     private(set) var isConnected = false
     private(set) var nodeName: String?
@@ -501,7 +507,9 @@ final class PlayerLinkService {
             canNext: queue?.canNext ?? true,
             canPrevious: queue?.canPrevious ?? true,
             albumID: albumID,
-            coverURL: coverURL
+            coverURL: coverURL,
+            // 原样透传：这是"在播但可能没声音"的唯一信号，不能在这里丢。
+            outputWarning: Self.nonEmpty(state.outputWarning)
         )
     }
 
@@ -532,7 +540,7 @@ final class PlayerLinkService {
 
     private func post(_ path: String, body: [String: Int]? = nil) {
         guard let baseURL else { return }
-        Task {
+        Task { [weak self] in
             var request = URLRequest(url: baseURL.appendingPathComponent(path))
             request.httpMethod = "POST"
             request.timeoutInterval = 6
@@ -540,8 +548,35 @@ final class PlayerLinkService {
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.httpBody = try? JSONSerialization.data(withJSONObject: body)
             }
-            _ = try? await session.data(for: request)
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { return }
+                guard (200..<300).contains(http.statusCode) else {
+                    // 宿主明确拒绝（例如 AirPlay 没选设备）：把 error 文本原样交给 UI。
+                    // 其余状态码也给一句可读结果，避免"点了没反应"。
+                    let reason = Self.errorText(from: data)
+                        ?? "No Glass Player 拒绝了这条命令（HTTP \(http.statusCode)）"
+                    // 整个类是 @MainActor：Task 继承隔离，直接回调即可。
+                    self?.onCommandResult?(reason)
+                    return
+                }
+
+                self?.onCommandResult?(nil)
+            } catch {
+                // 传输层失败只影响这条联动，不打扰设备控制；连接状态由推送链路自己报。
+                return
+            }
         }
+    }
+
+    /// 宿主错误体统一是 `{"error": "..."}`。
+    private static func errorText(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let text = (object["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (text?.isEmpty ?? true) ? nil : text
     }
 
     // MARK: - HTTP
@@ -660,6 +695,8 @@ private struct PlaybackStateResponse: Decodable {
     let playbackSessionId: Int64?
     let albumId: Int64?
     let canControl: Bool?
+    /// 输出链路自检结论：与桌面/Web/Uno/SwiftUI 同一字段。
+    let outputWarning: String?
 }
 
 private struct QueueItemResponse: Decodable {

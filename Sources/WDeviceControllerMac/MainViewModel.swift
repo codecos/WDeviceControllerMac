@@ -20,6 +20,10 @@ final class MainViewModel: ObservableObject {
     @Published private(set) var isPlayerLinked = false
     @Published private(set) var playerLinkName: String?
     @Published private(set) var isPlayerLinkPrimary = false
+    /// No Glass Player 报来的"在播但可能没声音"结论（来自状态推送，链路恢复后自动消失）。
+    @Published private(set) var playerOutputWarning: String?
+    /// 播放命令被 No Glass Player 拒绝的原因（来自 409 响应，用户关掉面板或下次成功时清除）。
+    @Published private(set) var playerCommandError: String?
 
     // MARK: - 音量与音源
 
@@ -65,6 +69,8 @@ final class MainViewModel: ObservableObject {
 
     private let playerLink = PlayerLinkService()
     private var latestPlayerSnapshot: PlayerLinkSnapshot?
+    /// 已提示过的输出链路结论文本：同一条只提示一次。
+    private var lastPlayerWarning: String?
 
     private var initialized = false
     private var shouldAutoReconnect = false
@@ -142,6 +148,9 @@ final class MainViewModel: ObservableObject {
         }
         playerLink.onSnapshot = { [weak self] snapshot in
             Task { @MainActor in self?.handlePlayerSnapshot(snapshot) }
+        }
+        playerLink.onCommandResult = { [weak self] message in
+            Task { @MainActor in self?.playerCommandError = message }
         }
 
         // 换到 Retina / 外接屏后按新的 backingScaleFactor 重新取封面（对应 Windows 的 UpdateAlbumArtRenderScale）。
@@ -791,6 +800,21 @@ final class MainViewModel: ObservableObject {
 
     private func handlePlayerSnapshot(_ snapshot: PlayerLinkSnapshot?) {
         latestPlayerSnapshot = snapshot
+
+        // 输出链路结论按文本去重：状态每秒推一次，同一句不能反复刷。
+        // 字段变空说明链路恢复，清掉记录以便再次失效时还能提示。
+        let warning = snapshot?.outputWarning
+        if let warning, !warning.isEmpty {
+            if warning != lastPlayerWarning {
+                lastPlayerWarning = warning
+                playerOutputWarning = warning
+            }
+        } else {
+            lastPlayerWarning = nil
+            playerOutputWarning = nil
+        }
+
+
         if isPlayerLinkPrimary {
             applyPlayerNowPlaying()
         }
