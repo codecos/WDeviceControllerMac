@@ -298,16 +298,30 @@ final class StatusItemController: NSObject {
         ) { [weak self] event in
             guard let self, self.isShown else { return event }
             if event.window === self.panel { return event }
-            if self.isStatusBarWindow(event.window) { return event }
+            if self.isStatusItemEvent(event) { return event }
             self.hide()
             return event
         }
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
-            self?.hide()
+        ) { [weak self] event in
+            guard let self, self.isShown else { return }
+            // 全局监听也会收到点在菜单栏图标上的事件；此时交给按钮的 mouseUp 去 toggle，
+            // 否则这里先 hide、mouseUp 又 show，面板会关不上。
+            if self.isStatusItemEvent(event) { return }
+            self.hide()
         }
+    }
+
+    /// 状态栏图标上的点击不当作「点击外部」。
+    private func isStatusItemEvent(_ event: NSEvent) -> Bool {
+        if isStatusBarWindow(event.window) { return true }
+        guard event.window == nil else { return false }
+        guard let button = statusItem.button, let window = button.window else { return false }
+        let frameInWindow = button.convert(button.bounds, to: nil)
+        let frameOnScreen = window.convertToScreen(frameInWindow).insetBy(dx: -4, dy: -4)
+        return frameOnScreen.contains(event.locationInWindow)
     }
 
     private func removeClickMonitors() {
