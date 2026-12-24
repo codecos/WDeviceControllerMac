@@ -55,6 +55,8 @@ final class StatusItemController: NSObject {
         button.action = #selector(statusButtonClicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.imagePosition = .imageOnly
+        button.imageHugsTitle = true
+        button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         button.toolTip = "WDeviceController"
         updateStatusIcon()
     }
@@ -158,12 +160,118 @@ final class StatusItemController: NSObject {
 
     private func updateStatusIcon() {
         let connected = viewModel.isConnected
-        // 与 App 图标同一套滑杆语义；菜单栏只能用模板字形，粗细 + 透明度承担连接状态。
-        guard let image = statusIcon(connected: connected) else { return }
+        let source = viewModel.selectedSource ?? "--"
+        let volumeText = viewModel.isMuted
+            ? L("静音", "Muted")
+            : viewModel.volumeText
+
+        guard connected else {
+            // 与 App 图标同一套滑杆语义；未连接时只留图标并压暗。
+            guard let image = statusIcon(connected: false) else { return }
+            statusItem.button?.image = image
+            statusItem.button?.title = ""
+            statusItem.button?.toolTip = L("WDeviceController · 未连接", "WDeviceController · Disconnected")
+            return
+        }
+
+        guard let image = connectedStatusImage(source: source, volumeText: volumeText) else { return }
         statusItem.button?.image = image
-        statusItem.button?.toolTip = connected
-            ? L("WDeviceController · 已连接", "WDeviceController · Connected")
-            : L("WDeviceController · 未连接", "WDeviceController · Disconnected")
+        statusItem.button?.title = ""
+        statusItem.button?.toolTip = LF(
+            "WDeviceController · 已连接 · 音源 %@ · 音量 %@",
+            "WDeviceController · Connected · Source %@ · Volume %@",
+            source, volumeText
+        )
+    }
+
+    /// 整个状态栏内容合成一张模板图：滑杆图标、音源、喇叭、音量共用同一条垂直中线，
+    /// 不再依赖按钮标题和附件图标的基线对齐（附件图标会比文字高一截）。
+    private func connectedStatusImage(source: String, volumeText: String) -> NSImage? {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black
+        ]
+        let sourceText = NSAttributedString(string: source, attributes: attributes)
+        let volumeTextAttr = NSAttributedString(string: volumeText, attributes: attributes)
+        let sourceSize = sourceText.size()
+        let volumeSize = volumeTextAttr.size()
+
+        guard let slider = symbolImage(name: "slider.horizontal.3", pointSize: 15, weight: .semibold),
+              let speaker = speakerImage() else {
+            return statusIcon(connected: true)
+        }
+
+        let sliderSize = NSSize(width: 18, height: 16)
+        // 喇叭占固定槽宽，声波条数变化时音量数字不会左右跳动。
+        let speakerSlotWidth = symbolImage(name: "speaker.wave.3.fill", pointSize: 12, weight: .medium)?.size.width
+            ?? speaker.size.width
+        let gap: CGFloat = 4
+        let smallGap: CGFloat = 3
+        let height: CGFloat = max(18, sourceSize.height, volumeSize.height)
+        let width = ceil(sliderSize.width + gap + sourceSize.width + gap + speakerSlotWidth + smallGap + volumeSize.width)
+
+        let image = NSImage(size: NSSize(width: width, height: height))
+        image.lockFocus()
+        guard let context = NSGraphicsContext.current else {
+            image.unlockFocus()
+            return nil
+        }
+        context.imageInterpolation = .high
+
+        slider.draw(
+            in: NSRect(x: 0, y: (height - sliderSize.height) / 2, width: sliderSize.width, height: sliderSize.height),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1
+        )
+
+        var x = sliderSize.width + gap
+        sourceText.draw(at: NSPoint(x: x, y: (height - sourceSize.height) / 2))
+        x += sourceSize.width + gap
+
+        let speakerRect = NSRect(
+            x: x + (speakerSlotWidth - speaker.size.width) / 2,
+            y: (height - speaker.size.height) / 2,
+            width: speaker.size.width,
+            height: speaker.size.height
+        )
+        speaker.draw(in: speakerRect, from: .zero, operation: .sourceOver, fraction: 1)
+        x += speakerSlotWidth + smallGap
+
+        volumeTextAttr.draw(at: NSPoint(x: x, y: (height - volumeSize.height) / 2))
+
+        image.unlockFocus()
+        image.isTemplate = true
+        return image
+    }
+
+    private func speakerImage() -> NSImage? {
+        let symbolName: String
+        if viewModel.isMuted {
+            symbolName = "speaker.slash.fill"
+        } else {
+            let span = max(viewModel.volumeMax - viewModel.volumeMin, 1)
+            let ratio = min(max((viewModel.volume - viewModel.volumeMin) / span, 0), 1)
+            if viewModel.volume <= 0 {
+                symbolName = "speaker.fill"
+            } else if ratio <= 0.33 {
+                symbolName = "speaker.wave.1.fill"
+            } else if ratio <= 0.66 {
+                symbolName = "speaker.wave.2.fill"
+            } else {
+                symbolName = "speaker.wave.3.fill"
+            }
+        }
+        return symbolImage(name: symbolName, pointSize: 12, weight: .medium)
+    }
+
+    /// 纯黑符号图，合成到模板图里只保留 alpha。
+    private func symbolImage(name: String, pointSize: CGFloat, weight: NSFont.Weight) -> NSImage? {
+        let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.black]))
+        return NSImage(systemSymbolName: name, accessibilityDescription: name)?
+            .withSymbolConfiguration(configuration)
     }
 
     /// 模板图只认 alpha，未连接时把透明度压进图里，系统着色深浅都不会把它提亮。

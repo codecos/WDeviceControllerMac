@@ -48,6 +48,16 @@ enum Translations {
             .ko: "WDeviceController · 연결 안 됨",
             .de: "WDeviceController · Nicht verbunden"
         ],
+        "WDeviceController · Connected · Source %@ · Volume %@": [
+            .ja: "WDeviceController · 接続済み · 入力 %@ · 音量 %@",
+            .ko: "WDeviceController · 연결됨 · 입력 %@ · 음량 %@",
+            .de: "WDeviceController · Verbunden · Quelle %@ · Lautstärke %@"
+        ],
+        "Muted": [
+            .ja: "ミュート",
+            .ko: "음소거",
+            .de: "Stumm"
+        ],
         "Connected": [
             .ja: "接続済み",
             .ko: "연결됨",
